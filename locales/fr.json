@@ -92,5 +92,9 @@
   "gh.add_server": "Ajouter un serveur",
   "gh.add_server_help": "Un serveur autre que github.com (GitHub Enterprise) : son hôte, l’adresse de son interface web quand ce n’est pas https://<hôte>, et un jeton d’accès personnel. Le jeton n’est envoyé qu’à ce serveur.",
   "gh.address_hint": "Adresse web (vide : https://<hôte>)",
-  "gh.add": "Ajouter"
+  "gh.add": "Ajouter",
+  "gh.network": "Certificat et proxy",
+  "gh.network_help": "Pour un serveur GitHub d’entreprise : l’autorité de certification qui a signé son certificat (un fichier PEM), et un proxy par lequel passent les requêtes (http://hôte:port). Vide : ceux du système.",
+  "gh.ca_hint": "Autorité de certification (chemin d’un fichier .pem)",
+  "gh.proxy_hint": "Proxy (http://hôte:port)"
 }

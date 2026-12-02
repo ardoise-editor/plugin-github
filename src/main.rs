@@ -93,13 +93,18 @@ impl Ctx {
         let store = self.store.clone();
         let host = project.host.clone();
         // The keychain may take a while: away from the other tasks.
-        let (address, token) = tokio::task::spawn_blocking(move || {
+        let (address, token, (ca, proxy)) = tokio::task::spawn_blocking(move || {
             let store = lock(&store);
-            (store.address(&host), store.token(&host))
+            (
+                store.address(&host),
+                store.token(&host),
+                store.network(&host),
+            )
         })
         .await
         .ok()?;
-        (!token.is_empty()).then(|| Client::new(&address, &project.path, &token))
+        (!token.is_empty())
+            .then(|| Client::with_network(&address, &project.path, &token, &ca, &proxy))
     }
 
     /// Tries the token of the server, then reads what is on show.

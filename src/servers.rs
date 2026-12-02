@@ -17,11 +17,13 @@ pub struct Draft {
     /// The servers to forget.
     pub forget: BTreeSet<String>,
     /// The servers to add (or to give a new token): host → (address, token).
-    pub add: BTreeMap<String, (String, String)>,
+    pub add: BTreeMap<String, (String, String, String, String)>,
     /// What is typed in the form.
     pub host: String,
     pub address: String,
     pub token: String,
+    pub ca: String,
+    pub proxy: String,
 }
 
 impl Draft {
@@ -43,8 +45,11 @@ impl Draft {
             return false;
         }
         let address = self.address.trim().trim_end_matches('/').to_string();
+        let (ca, proxy) = (self.ca.trim().to_string(), self.proxy.trim().to_string());
         self.forget.remove(&host);
-        self.add.insert(host, (address, token));
+        self.add.insert(host, (address, token, ca, proxy));
+        self.ca.clear();
+        self.proxy.clear();
         self.host.clear();
         self.address.clear();
         self.token.clear();
@@ -92,7 +97,7 @@ pub fn view(draft: &Draft, known: &[(String, String)]) -> Node {
         }
         lines.push(row(line).spacing(10.0));
     }
-    for (host, (address, _)) in &draft.add {
+    for (host, (address, ..)) in &draft.add {
         let shown = if address.is_empty() {
             format!("https://{host}")
         } else {
@@ -128,6 +133,20 @@ pub fn view(draft: &Draft, known: &[(String, String)]) -> Node {
                 draft.address.clone(),
                 t!("gh.address_hint").to_string(),
             ),
+            row([
+                text(t!("gh.network").to_string()).style(TextStyle::Caption),
+                help(
+                    t!("gh.network").to_string(),
+                    t!("gh.network_help").to_string(),
+                ),
+            ])
+            .spacing(8.0),
+            input("srv_ca", draft.ca.clone(), t!("gh.ca_hint").to_string()),
+            input(
+                "srv_proxy",
+                draft.proxy.clone(),
+                t!("gh.proxy_hint").to_string(),
+            ),
             Node::Input {
                 id: "srv_token".into(),
                 value: draft.token.clone(),
@@ -138,6 +157,7 @@ pub fn view(draft: &Draft, known: &[(String, String)]) -> Node {
                 focus: false,
                 submit_back: None,
                 cancel: None,
+                browse: None,
             },
             row([
                 Node::Fill,
@@ -163,6 +183,8 @@ pub fn event(ctx: &Ctx, event: &UiEvent) {
             "srv_host" => d.host = text,
             "srv_address" => d.address = text,
             "srv_token" => d.token = text,
+            "srv_ca" => d.ca = text,
+            "srv_proxy" => d.proxy = text,
             "srv:add" => {
                 if !d.add_typed() {
                     return false;
@@ -186,7 +208,10 @@ pub fn event(ctx: &Ctx, event: &UiEvent) {
     if !changed {
         return;
     }
-    let typing = matches!(action, "srv_host" | "srv_address" | "srv_token");
+    let typing = matches!(
+        action,
+        "srv_host" | "srv_address" | "srv_token" | "srv_ca" | "srv_proxy"
+    );
     if ctx.with(|s| s.settings_waits) {
         ctx.host
             .settings_pending(SETTINGS, ctx.with(|s| s.servers.pending()));
@@ -218,10 +243,12 @@ pub fn apply(ctx: &Ctx) {
             for host in &forget {
                 store.forget(host);
             }
-            for (host, (address, token)) in &add {
+            for (host, (address, token, ca, proxy)) in &add {
                 store.set_token(host, token);
                 if let Some(server) = store.servers.get_mut(host) {
                     server.address = address.clone();
+                    server.ca = ca.clone();
+                    server.proxy = proxy.clone();
                 }
             }
             store.save()
@@ -292,7 +319,12 @@ mod tests {
         assert!(draft.add_typed());
         assert_eq!(
             draft.add["git.example.com"],
-            ("https://git.example.com".to_string(), "tok".to_string())
+            (
+                "https://git.example.com".to_string(),
+                "tok".to_string(),
+                String::new(),
+                String::new()
+            )
         );
         assert_eq!(draft.pending(), 1);
         assert!(draft.host.is_empty() && draft.token.is_empty());
@@ -313,9 +345,10 @@ mod tests {
     fn the_page_shows_what_waits_and_has_a_form_with_a_secret_token() {
         let mut draft = Draft::default();
         draft.forget.insert("old.example.com".into());
-        draft
-            .add
-            .insert("new.example.com".into(), (String::new(), "t".into()));
+        draft.add.insert(
+            "new.example.com".into(),
+            (String::new(), "t".into(), String::new(), String::new()),
+        );
         let known = vec![(
             "old.example.com".to_string(),
             "https://old.example.com".to_string(),
