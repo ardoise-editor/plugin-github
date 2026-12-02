@@ -83,5 +83,14 @@
   "gh.tags_none": "No tag.",
   "gh.title": "Title",
   "gh.token": "Personal access token",
-  "gh.too_large": "too large to be shown"
+  "gh.too_large": "too large to be shown",
+  "gh.servers": "Servers",
+  "gh.to_forget": "to forget",
+  "gh.to_add": "to add",
+  "gh.undo": "Undo",
+  "gh.forget_server": "Forget",
+  "gh.add_server": "Add a server",
+  "gh.add_server_help": "A server other than github.com (GitHub Enterprise): its host, the address of its web interface when it is not https://<host>, and a personal access token. The token is sent to that server only.",
+  "gh.address_hint": "Web address (empty: https://<host>)",
+  "gh.add": "Add"
 }
