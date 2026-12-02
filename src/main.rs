@@ -12,6 +12,7 @@ mod actions;
 mod api;
 mod fsutil;
 mod remote;
+mod servers;
 mod state;
 mod store;
 mod ui;
@@ -82,7 +83,8 @@ impl Ctx {
                 .collect()
         };
         let state = lock(&self.shared);
-        self.host.render(SETTINGS, ui::settings(&state, &hosts));
+        self.host
+            .render(SETTINGS, servers::view(&state.servers, &hosts));
     }
 
     /// The client of the project on show, when its server has a token.
@@ -91,13 +93,18 @@ impl Ctx {
         let store = self.store.clone();
         let host = project.host.clone();
         // The keychain may take a while: away from the other tasks.
-        let (address, token) = tokio::task::spawn_blocking(move || {
+        let (address, token, (ca, proxy)) = tokio::task::spawn_blocking(move || {
             let store = lock(&store);
-            (store.address(&host), store.token(&host))
+            (
+                store.address(&host),
+                store.token(&host),
+                store.network(&host),
+            )
         })
         .await
         .ok()?;
-        (!token.is_empty()).then(|| Client::new(&address, &project.path, &token))
+        (!token.is_empty())
+            .then(|| Client::with_network(&address, &project.path, &token, &ca, &proxy))
     }
 
     /// Tries the token of the server, then reads what is on show.
@@ -289,7 +296,44 @@ impl Plugin for GitHub {
             return;
         };
         let _guard = self.runtime.enter();
+        if event.panel == SETTINGS {
+            servers::event(&ctx, event);
+            return;
+        }
         actions::event(&ctx, event);
+    }
+
+    fn settings_mode(&mut self, _: &Host, draft: bool) {
+        let Some(ctx) = self.ctx() else {
+            return;
+        };
+        ctx.with(|s| s.settings_waits = draft);
+        if draft {
+            ctx.host
+                .settings_pending(SETTINGS, ctx.with(|s| s.servers.pending()));
+        }
+    }
+
+    fn settings_apply(&mut self, _: &Host, panel: &str) {
+        let Some(ctx) = self.ctx() else {
+            return;
+        };
+        if panel == SETTINGS {
+            let _guard = self.runtime.enter();
+            servers::apply(&ctx);
+        }
+    }
+
+    fn settings_cancel(&mut self, _: &Host, panel: &str) {
+        if let (SETTINGS, Some(ctx)) = (panel, self.ctx()) {
+            servers::cancel(&ctx);
+        }
+    }
+
+    fn settings_reset(&mut self, _: &Host, panel: &str) {
+        if let (SETTINGS, Some(ctx)) = (panel, self.ctx()) {
+            servers::reset(&ctx);
+        }
     }
 
     fn active_file_changed(&mut self, _: &Host, path: Option<&Path>) {

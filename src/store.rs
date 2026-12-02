@@ -18,6 +18,13 @@ pub struct Server {
     /// The token, only when the system has no keychain.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub token: String,
+    /// A certificate authority (a PEM file) the server's certificate is
+    /// checked against, for a server of a company.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ca: String,
+    /// A proxy the requests to this server go through.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub proxy: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -60,6 +67,14 @@ impl Store {
             .map(|s| s.address.trim())
             .filter(|a| !a.is_empty())
             .map_or_else(|| format!("https://{host}"), str::to_string)
+    }
+
+    /// The certificate authority and the proxy of a server (empty: none).
+    pub fn network(&self, host: &str) -> (String, String) {
+        self.servers
+            .get(host)
+            .map(|s| (s.ca.trim().to_string(), s.proxy.trim().to_string()))
+            .unwrap_or_default()
     }
 
     /// The token of a server (empty: none). The keychain may take a while:

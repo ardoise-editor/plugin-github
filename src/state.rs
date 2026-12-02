@@ -59,6 +59,11 @@ pub struct State {
     /// A button that asks to be clicked twice, and was clicked once.
     pub armed: Option<String>,
 
+    /// What was done on the settings page and waits for Apply.
+    pub servers: crate::servers::Draft,
+    /// The editor keeps the changes of the settings waiting for Apply.
+    pub settings_waits: bool,
+
     /// Typed to connect.
     pub token: String,
     pub address: String,

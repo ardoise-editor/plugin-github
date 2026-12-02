@@ -473,6 +473,28 @@ fn message_of(body: &str) -> String {
     said
 }
 
+/// `builder` with the certificate authority and the proxy given.
+fn network(
+    mut builder: reqwest::ClientBuilder,
+    ca: &str,
+    proxy: &str,
+) -> Result<reqwest::Client, Error> {
+    let fail = |e: String| Error::Network(e);
+    if !ca.is_empty() {
+        let pem = std::fs::read(ca).map_err(|e| fail(format!("{ca}: {e}")))?;
+        if !String::from_utf8_lossy(&pem).contains("-----BEGIN CERTIFICATE-----") {
+            return Err(fail(format!("{ca}: not a PEM certificate")));
+        }
+        let cert = reqwest::Certificate::from_pem(&pem).map_err(|e| fail(format!("{ca}: {e}")))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    if !proxy.is_empty() {
+        let proxy = reqwest::Proxy::all(proxy).map_err(|e| fail(format!("{proxy}: {e}")))?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|e| fail(e.to_string()))
+}
+
 /// The API of one repository, with the token of its server.
 #[derive(Clone)]
 pub struct Client {
@@ -495,6 +517,18 @@ impl Client {
     /// `server`: the address of the web interface (`https://github.com`).
     /// Only `https` carries a token, but to this machine itself.
     pub fn new(server: &str, project: &str, token: &str) -> Result<Client, Error> {
+        Client::with_network(server, project, token, "", "")
+    }
+
+    /// The same, with a certificate authority (the path of a PEM file) and a
+    /// proxy for a server of a company (empty: none).
+    pub fn with_network(
+        server: &str,
+        project: &str,
+        token: &str,
+        ca: &str,
+        proxy: &str,
+    ) -> Result<Client, Error> {
         let server = server.trim_end_matches('/');
         let local = ["http://localhost", "http://127.0.0.1"].iter().any(|l| {
             server
@@ -509,14 +543,13 @@ impl Client {
         } else {
             format!("{server}/api/v3")
         };
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .timeout(TIMEOUT)
             .user_agent("ardoise-github")
             // An answer that sends elsewhere is not followed: the token
             // would go with it.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| Error::Network(e.to_string()))?;
+            .redirect(reqwest::redirect::Policy::none());
+        let http = network(builder, ca, proxy)?;
         Ok(Client {
             http,
             base,
@@ -1189,5 +1222,23 @@ mod tests {
         );
         assert!(moved.renamed_file && !moved.too_large);
         assert!(moved.patch().contains("rename from o\nrename to n"));
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_or_wrong_certificate_and_a_wrong_proxy_are_told_not_ignored() {
+        let url = "https://git.example.com";
+        assert!(Client::with_network(url, "a/b", "t", "", "").is_ok());
+        assert!(Client::with_network(url, "a/b", "t", "/no/such.pem", "").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.pem");
+        std::fs::write(&bad, "not a certificate").unwrap();
+        assert!(Client::with_network(url, "a/b", "t", &bad.to_string_lossy(), "").is_err());
+        assert!(Client::with_network(url, "a/b", "t", "", "http://proxy.example:3128").is_ok());
+        assert!(Client::with_network(url, "a/b", "t", "", "::not a proxy::").is_err());
     }
 }
