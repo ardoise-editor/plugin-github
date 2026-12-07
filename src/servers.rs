@@ -11,6 +11,9 @@ use ardoise_plugin::ui::*;
 use crate::state::Link;
 use crate::{lock, Ctx, SETTINGS};
 
+/// The server a token is for when no host is typed.
+const HOST: &str = "github.com";
+
 /// What was done on the page and is not kept yet.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Draft {
@@ -24,6 +27,8 @@ pub struct Draft {
     pub token: String,
     pub ca: String,
     pub proxy: String,
+    /// Add was pressed without a token.
+    pub no_token: bool,
 }
 
 impl Draft {
@@ -32,21 +37,26 @@ impl Draft {
         self.forget.len() + self.add.len()
     }
 
-    /// The server typed in the form goes to the list of those to add.
+    /// The server typed in the form goes to the list of those to add. With no
+    /// host, it is the one of the address, else the usual one.
     fn add_typed(&mut self) -> bool {
-        let host = self
-            .host
-            .trim()
-            .trim_start_matches("https://")
+        let host = [self.host.trim(), self.address.trim()]
+            .into_iter()
+            .find(|typed| !typed.is_empty())
+            .unwrap_or(HOST)
             .to_lowercase();
-        let host = host.trim_end_matches('/').to_string();
+        let host = host
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let host = host.split('/').next().unwrap_or(host).to_string();
         let token = self.token.trim().to_string();
-        if host.is_empty() || token.is_empty() {
+        self.no_token = token.is_empty();
+        if host.is_empty() || self.no_token {
             return false;
         }
         let address = self.address.trim().trim_end_matches('/').to_string();
         let (ca, proxy) = (self.ca.trim().to_string(), self.proxy.trim().to_string());
-        self.forget.remove(&host);
         self.add.insert(host, (address, token, ca, proxy));
         self.ca.clear();
         self.proxy.clear();
@@ -127,7 +137,11 @@ pub fn view(draft: &Draft, known: &[(String, String)]) -> Node {
                 ),
             ])
             .spacing(8.0),
-            input("srv_host", draft.host.clone(), "github.com"),
+            input(
+                "srv_host",
+                draft.host.clone(),
+                t!("gh.host_hint", host = HOST).to_string(),
+            ),
             input(
                 "srv_address",
                 draft.address.clone(),
@@ -158,8 +172,14 @@ pub fn view(draft: &Draft, known: &[(String, String)]) -> Node {
                 submit_back: None,
                 cancel: None,
                 browse: None,
+                icon: None,
             },
             row([
+                if draft.no_token {
+                    text(t!("gh.token_missing").to_string()).style(TextStyle::Error)
+                } else {
+                    text("")
+                },
                 Node::Fill,
                 button(t!("gh.add").to_string(), "srv:add")
                     .icon("plus")
@@ -186,9 +206,7 @@ pub fn event(ctx: &Ctx, event: &UiEvent) {
             "srv_ca" => d.ca = text,
             "srv_proxy" => d.proxy = text,
             "srv:add" => {
-                if !d.add_typed() {
-                    return false;
-                }
+                d.add_typed();
             }
             _ => {
                 if let Some(host) = action.strip_prefix("srv:forget:") {
@@ -221,6 +239,8 @@ pub fn event(ctx: &Ctx, event: &UiEvent) {
         }
     } else if typing {
         // Nothing to keep yet.
+    } else if action == "srv:add" && ctx.with(|s| s.servers.no_token) {
+        ctx.render_settings();
     } else {
         apply(ctx);
     }
@@ -246,9 +266,17 @@ pub fn apply(ctx: &Ctx) {
             for (host, (address, token, ca, proxy)) in &add {
                 store.set_token(host, token);
                 if let Some(server) = store.servers.get_mut(host) {
-                    server.address = address.clone();
-                    server.ca = ca.clone();
-                    server.proxy = proxy.clone();
+                    // A new token for a server known: the rest stays, but for
+                    // what was typed.
+                    for (kept, typed) in [
+                        (&mut server.address, address),
+                        (&mut server.ca, ca),
+                        (&mut server.proxy, proxy),
+                    ] {
+                        if !typed.is_empty() {
+                            kept.clone_from(typed);
+                        }
+                    }
                 }
             }
             store.save()
@@ -259,16 +287,20 @@ pub fn apply(ctx: &Ctx) {
             s.servers.host = draft.host.clone();
             s.servers.address = draft.address.clone();
             s.servers.token = draft.token.clone();
-            let current = s.host().map(str::to_string);
-            let touched = |h: &String| current.as_ref() == Some(h);
-            if draft.forget.iter().any(touched) {
+            let current = s.checkout.as_ref().map(|c| c.project.clone());
+            let touched = |h: &String| {
+                current
+                    .as_ref()
+                    .is_some_and(|p| *h == p.host || *h == p.alias)
+            };
+            if draft.add.keys().any(touched) {
+                s.link = Link::Checking;
+            } else if draft.forget.iter().any(touched) {
                 s.link = Link::NoToken;
                 s.requests = None;
                 s.shown = None;
                 s.pipelines = None;
                 s.tags = None;
-            } else if draft.add.keys().any(touched) {
-                s.link = Link::Checking;
             }
             if let Ok(Err(error)) = &kept {
                 s.notice = Some((error.clone(), true));
@@ -328,17 +360,35 @@ mod tests {
         );
         assert_eq!(draft.pending(), 1);
         assert!(draft.host.is_empty() && draft.token.is_empty());
-        // Nothing to add without a host and a token.
-        assert!(!typed("", "x").add_typed());
-        assert!(!typed("a.b", "").add_typed());
+        // Nothing to add without a token: the page says so.
+        let mut draft = typed("a.b", "");
+        assert!(!draft.add_typed());
+        let page = serde_json::to_string(&view(&draft, &[])).unwrap();
+        assert!(page.contains(&*t!("gh.token_missing")));
+        draft.token = "tok".into();
+        assert!(draft.add_typed() && !draft.no_token);
     }
 
     #[test]
-    fn adding_a_server_that_was_to_be_forgotten_keeps_it() {
+    fn a_token_alone_is_for_the_usual_server() {
+        let mut draft = Draft {
+            token: "tok".into(),
+            ..Draft::default()
+        };
+        assert!(draft.add_typed());
+        assert!(draft.add.contains_key(HOST));
+        // With an address, it is for that one: never sent to another.
+        let mut draft = typed("", "tok");
+        assert!(draft.add_typed());
+        assert_eq!(draft.add.keys().collect::<Vec<_>>(), ["git.example.com"]);
+    }
+
+    #[test]
+    fn a_server_forgotten_then_added_starts_anew() {
         let mut draft = typed("git.example.com", "tok");
         draft.forget.insert("git.example.com".into());
         draft.add_typed();
-        assert!(draft.forget.is_empty());
+        assert_eq!((draft.forget.len(), draft.add.len()), (1, 1));
     }
 
     #[test]

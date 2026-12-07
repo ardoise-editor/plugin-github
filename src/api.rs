@@ -19,6 +19,19 @@ pub enum Error {
     Network(String),
 }
 
+impl Error {
+    /// It may go away by itself: the server or the network, not the token.
+    pub fn passes(&self) -> bool {
+        match self {
+            Error::Unauthorized => false,
+            // GitHub says 403 too when it was asked too much.
+            Error::Server(403, said) => said.contains("rate limit"),
+            Error::Server(status, _) => *status >= 500 || *status == 429,
+            Error::Network(_) => true,
+        }
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -51,10 +64,7 @@ pub struct Pipeline {
 impl Pipeline {
     /// It can still change by itself.
     pub fn running(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            "created" | "waiting_for_resource" | "preparing" | "pending" | "running"
-        )
+        moving(&self.status)
     }
 }
 
@@ -67,6 +77,23 @@ pub struct Job {
     pub status: String,
     pub duration: Option<f64>,
     pub allow_failure: bool,
+    pub web_url: String,
+}
+
+/// What something else than GitHub Actions says of a commit.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Check {
+    pub name: String,
+    pub status: String,
+    pub web_url: String,
+}
+
+/// A pipeline, a job or a check with this status can still change by itself.
+pub fn moving(status: &str) -> bool {
+    matches!(
+        status,
+        "created" | "waiting_for_resource" | "preparing" | "pending" | "running"
+    )
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -92,6 +119,59 @@ pub struct MergeRequest {
     pub head_pipeline: Option<Pipeline>,
     /// The source branch is of this repository (not of a fork).
     pub same_repository: bool,
+    /// The commit of the target the pull request is made on.
+    pub base_sha: Option<String>,
+    /// Its name in the other API of GitHub (GraphQL).
+    pub node_id: String,
+    /// GitHub is working out whether it can be merged: it will say by itself.
+    pub checking: bool,
+    /// Who is still to read it, and its labels.
+    pub reviewers: Vec<User>,
+    pub labels: Vec<String>,
+}
+
+/// What someone said of a pull request last: yes, or changes to make.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Verdict {
+    pub review: u64,
+    pub user: String,
+    pub approved: bool,
+    /// The commit that was read.
+    pub sha: String,
+}
+
+/// What a tag is published with.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Release {
+    pub id: u64,
+    pub tag_name: String,
+    pub name: String,
+    pub description: String,
+    pub released_at: String,
+    pub draft: bool,
+    pub prerelease: bool,
+    pub web_url: String,
+    /// The name and the address of each file.
+    pub assets: Vec<(String, String)>,
+}
+
+/// What a release is written as.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NewRelease {
+    pub tag: String,
+    pub name: String,
+    pub notes: String,
+    pub prerelease: bool,
+    /// The one it changes.
+    pub known: Option<u64>,
+}
+
+impl MergeRequest {
+    /// The commits its diff is between, when both are known: the one of the
+    /// target, the one at its head.
+    pub fn commits(&self) -> Option<(String, String)> {
+        self.base_sha.clone().zip(self.sha.clone())
+    }
 }
 
 /// A file of a merge request.
@@ -110,6 +190,54 @@ pub struct FileDiff {
 }
 
 impl FileDiff {
+    /// The folder it is in (empty: the top one).
+    pub fn dir(&self) -> &str {
+        self.new_path.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
+
+    pub fn name(&self) -> &str {
+        self.new_path
+            .rsplit_once('/')
+            .map_or(&self.new_path, |(_, name)| name)
+    }
+
+    /// The server gave no diff though the text of the file changed.
+    pub fn left_out(&self) -> bool {
+        self.diff.is_empty() && self.too_large
+    }
+
+    /// The line is among those of the diff GitHub has: only these take a
+    /// comment. Not known when the diff was left out.
+    pub fn has_line(&self, old: Option<u64>, new: Option<u64>) -> bool {
+        if self.diff.is_empty() {
+            return true;
+        }
+        let (mut at_old, mut at_new) = (0u64, 0u64);
+        for line in self.diff.lines() {
+            if let Some(hunk) = line.strip_prefix("@@ -") {
+                let start = |side: &str| {
+                    let number = side.split([',', ' ']).next().unwrap_or_default();
+                    number.parse::<u64>().unwrap_or(0)
+                };
+                let (left, right) = hunk.split_once(" +").unwrap_or((hunk, ""));
+                (at_old, at_new) = (start(left), start(right));
+                continue;
+            }
+            let (left, right) = match line.as_bytes().first() {
+                Some(b'+') => (None, Some(at_new)),
+                Some(b'-') => (Some(at_old), None),
+                Some(b'\\') => continue,
+                _ => (Some(at_old), Some(at_new)),
+            };
+            if (new.is_some() && new == right) || (new.is_none() && old.is_some() && old == left) {
+                return true;
+            }
+            at_old += u64::from(left.is_some());
+            at_new += u64::from(right.is_some());
+        }
+        false
+    }
+
     /// The diff as `git diff` writes it, which is what the editor draws.
     pub fn patch(&self) -> String {
         let (old, new) = (&self.old_path, &self.new_path);
@@ -150,6 +278,8 @@ pub struct Position {
     pub old_path: Option<String>,
     pub new_line: Option<u64>,
     pub old_line: Option<u64>,
+    /// Said of a diff that changed since: the line is another one.
+    pub outdated: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -159,7 +289,7 @@ pub struct Note {
     pub body: String,
     pub author: User,
     pub created_at: String,
-    /// Said by GitLab itself ("added 1 commit").
+    /// Said by GitHub itself ("added 1 commit").
     pub system: bool,
     pub resolvable: bool,
     pub resolved: bool,
@@ -172,11 +302,13 @@ pub struct Note {
 #[serde(default)]
 pub struct Discussion {
     pub id: String,
+    /// Its name in GraphQL, which resolves it.
+    pub node: String,
     pub notes: Vec<Note>,
 }
 
 impl Discussion {
-    /// What people said (not GitLab's own lines).
+    /// What people said (not GitHub's own lines).
     pub fn said(&self) -> bool {
         self.notes.iter().any(|n| !n.system)
     }
@@ -211,11 +343,19 @@ pub struct Branch {
     pub default: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProjectInfo {
     pub default_branch: Option<String>,
+    /// How its pull requests can be merged, among `METHODS`.
+    pub methods: Vec<&'static str>,
+    /// GitHub deletes the branches merged by itself.
+    pub deletes_branches: bool,
+    /// The repository this one is a fork of.
+    pub parent: Option<String>,
 }
+
+/// The ways to merge, in the order they are proposed.
+pub const METHODS: [&str; 3] = ["merge", "squash", "rebase"];
 
 /// A workflow of GitHub Actions.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -224,27 +364,138 @@ pub struct Workflow {
     pub id: u64,
     pub name: String,
     pub state: String,
+    pub path: String,
+    /// What it asks for when it is started by hand.
+    #[serde(skip)]
+    pub inputs: Vec<Input>,
+}
+
+/// A value a workflow asks for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Input {
+    pub name: String,
+    pub about: String,
+    pub required: bool,
+    pub value: String,
+    pub kind: InputKind,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum InputKind {
+    #[default]
+    Text,
+    Yes,
+    Choice(Vec<String>),
+}
+
+/// What a workflow asks for when it is started by hand, read in its file;
+/// none if it can't be (no `workflow_dispatch`).
+pub fn inputs_of(file: &str) -> Option<Vec<Input>> {
+    use serde_yaml::Value as Yaml;
+    let plain = |v: &Yaml| match v {
+        Yaml::String(s) => s.clone(),
+        Yaml::Bool(b) => b.to_string(),
+        Yaml::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    let file: Yaml = serde_yaml::from_str(file).ok()?;
+    let named = "workflow_dispatch";
+    let dispatch = match file.get("on")? {
+        Yaml::String(event) => return (event == named).then(Vec::new),
+        Yaml::Sequence(events) => {
+            let found = events.iter().any(|e| e.as_str() == Some(named));
+            return found.then(Vec::new);
+        }
+        events => events.get(named)?,
+    };
+    let Some(inputs) = dispatch.get("inputs").and_then(Yaml::as_mapping) else {
+        return Some(Vec::new());
+    };
+    let found = inputs.iter().map(|(name, about)| {
+        let field = |key: &str| about.get(key).map(plain).unwrap_or_default();
+        let options: Vec<String> = about
+            .get("options")
+            .and_then(Yaml::as_sequence)
+            .map(|all| all.iter().map(plain).collect())
+            .unwrap_or_default();
+        let kind = match field("type").as_str() {
+            "boolean" => InputKind::Yes,
+            "choice" => InputKind::Choice(options),
+            _ => InputKind::Text,
+        };
+        let mut value = field("default");
+        match &kind {
+            // As GitHub does: the first one, and no.
+            InputKind::Choice(all) if value.is_empty() => {
+                value = all.first().cloned().unwrap_or_default();
+            }
+            InputKind::Yes if value.is_empty() => value = "false".into(),
+            _ => {}
+        }
+        Input {
+            name: plain(name),
+            about: field("description"),
+            required: field("required") == "true",
+            value,
+            kind,
+        }
+    });
+    Some(found.collect())
 }
 
 /// A merge request to make.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NewMergeRequest {
+    /// The repository the source branch is of (empty: the one on show).
+    pub from: String,
     pub source: String,
     pub target: String,
     pub title: String,
     pub description: String,
     pub draft: bool,
-    pub remove_source: bool,
-    pub squash: bool,
+    pub reviewers: Vec<User>,
+    pub labels: Vec<String>,
+}
+
+/// What is changed in a pull request.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Edited {
+    pub title: String,
+    pub description: String,
+    pub target: String,
+    pub reviewers: Vec<User>,
+    pub labels: Vec<String>,
+}
+
+/// Which pull requests are listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Wanted {
+    /// `opened`, `merged`, `closed` or `all`.
+    pub state: String,
+    /// Only those I made, or those I am to read.
+    pub mine: bool,
+    pub review: bool,
+    /// Words, or a number.
+    pub search: String,
+    /// How many pages of 100.
+    pub pages: u32,
+}
+
+/// The line of a file a comment is about: its numbers in the two versions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Line {
+    pub old_path: String,
+    pub new_path: String,
+    pub old: Option<u64>,
+    pub new: Option<u64>,
 }
 
 /// How a merge request is merged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergeOptions {
-    pub squash: bool,
+    /// One of `METHODS`.
+    pub method: String,
     pub remove_source: bool,
-    /// Merged by the server once the pipeline passes.
-    pub when_pipeline_succeeds: bool,
 }
 
 /// A part of an address (`/` stays: names of branches and tags have some).
@@ -272,7 +523,10 @@ fn user_of(value: &Value) -> User {
 }
 
 fn request_of(v: &Value) -> MergeRequest {
-    let merged = v["merged"].as_bool() == Some(true) || v["merged_at"].is_string();
+    // The last one: as a search gives it.
+    let merged = v["merged"].as_bool() == Some(true)
+        || v["merged_at"].is_string()
+        || v["pull_request"]["merged_at"].is_string();
     let state = if merged {
         "merged"
     } else if v["state"] == "closed" {
@@ -292,6 +546,7 @@ fn request_of(v: &Value) -> MergeRequest {
         web_url: text_of(v, "html_url"),
         updated_at: text_of(v, "updated_at"),
         sha: v["head"]["sha"].as_str().map(str::to_string),
+        base_sha: v["base"]["sha"].as_str().map(str::to_string),
         // Not known until GitHub has worked it out (null).
         has_conflicts: v["mergeable"].as_bool() == Some(false),
         detailed_merge_status: v["mergeable_state"].as_str().map(str::to_string),
@@ -302,6 +557,17 @@ fn request_of(v: &Value) -> MergeRequest {
         // repository, not of a fork.
         same_repository: v["head"]["repo"]["full_name"].is_string()
             && v["head"]["repo"]["full_name"] == v["base"]["repo"]["full_name"],
+        node_id: text_of(v, "node_id"),
+        // Said as null when it is not known yet; not said at all in a list.
+        checking: state == "opened" && v.get("mergeable").is_some_and(Value::is_null),
+        reviewers: v["requested_reviewers"]
+            .as_array()
+            .map(|all| all.iter().map(user_of).collect())
+            .unwrap_or_default(),
+        labels: v["labels"]
+            .as_array()
+            .map(|all| all.iter().map(|l| text_of(l, "name")).collect())
+            .unwrap_or_default(),
     }
 }
 
@@ -314,7 +580,8 @@ fn status_of(v: &Value) -> String {
         status
     };
     match said.as_str() {
-        "failure" | "timed_out" | "startup_failure" => "failed".into(),
+        "failure" | "timed_out" | "startup_failure" | "error" => "failed".into(),
+        "neutral" | "stale" => "skipped".into(),
         "cancelled" => "canceled".into(),
         "in_progress" => "running".into(),
         "queued" | "requested" | "waiting" => "pending".into(),
@@ -354,7 +621,52 @@ fn job_of(v: &Value) -> Job {
             .zip(seconds("completed_at"))
             .map(|(from, to)| (to - from).num_seconds() as f64),
         allow_failure: false,
+        web_url: text_of(v, "html_url"),
     }
+}
+
+fn release_of(v: &Value) -> Release {
+    Release {
+        id: v["id"].as_u64().unwrap_or(0),
+        tag_name: text_of(v, "tag_name"),
+        name: text_of(v, "name"),
+        description: text_of(v, "body"),
+        released_at: text_of(v, "published_at"),
+        draft: v["draft"] == true,
+        prerelease: v["prerelease"] == true,
+        web_url: text_of(v, "html_url"),
+        assets: v["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| (text_of(a, "name"), text_of(a, "browser_download_url")))
+            .collect(),
+    }
+}
+
+/// What each said last, in the order they spoke. A comment changes nothing;
+/// a review dismissed is none.
+pub fn verdicts(reviews: &[Value]) -> Vec<Verdict> {
+    let mut found: Vec<Verdict> = Vec::new();
+    for review in reviews {
+        let state = text_of(review, "state");
+        let user = user_of(&review["user"]).username;
+        if matches!(
+            state.as_str(),
+            "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
+        ) {
+            found.retain(|v| v.user != user);
+        }
+        if matches!(state.as_str(), "APPROVED" | "CHANGES_REQUESTED") {
+            found.push(Verdict {
+                review: review["id"].as_u64().unwrap_or(0),
+                user,
+                approved: state == "APPROVED",
+                sha: text_of(review, "commit_id"),
+            });
+        }
+    }
+    found
 }
 
 fn file_of(v: &Value) -> FileDiff {
@@ -389,7 +701,7 @@ fn note_of(v: &Value, position: Option<Position>) -> Note {
             .unwrap_or_default()
             .to_string(),
         system: false,
-        // Resolving a thread is not part of this API.
+        // Said by the other API: see `resolvable`.
         resolvable: false,
         resolved: false,
         position,
@@ -404,6 +716,7 @@ pub fn threads(conversation: &[Value], reviews: &[Value], lines: &[Value]) -> Ve
         .iter()
         .map(|c| Discussion {
             id: String::new(),
+            node: String::new(),
             notes: vec![note_of(c, None)],
         })
         .collect();
@@ -421,17 +734,24 @@ pub fn threads(conversation: &[Value], reviews: &[Value], lines: &[Value]) -> Ve
         if !note.body.is_empty() && state != "PENDING" {
             found.push(Discussion {
                 id: String::new(),
+                node: String::new(),
                 notes: vec![note],
             });
         }
     }
     for comment in lines {
         let line = |key: &str| comment[key].as_u64();
+        // The file is named as it is now, on both sides.
+        let path = comment["path"].as_str().map(str::to_string);
+        let at = line("line").or_else(|| line("original_line"));
+        let left = comment["side"] == "LEFT";
         let position = Position {
-            new_path: comment["path"].as_str().map(str::to_string),
-            old_path: None,
-            new_line: line("line").or_else(|| line("original_line")),
-            old_line: None,
+            new_path: path.clone(),
+            old_path: path,
+            new_line: at.filter(|_| !left),
+            old_line: at.filter(|_| left),
+            // A comment on a whole file has no line and is not old.
+            outdated: line("line").is_none() && comment["subject_type"] != "file",
         };
         let note = note_of(comment, Some(position));
         let root = comment["in_reply_to_id"]
@@ -442,6 +762,7 @@ pub fn threads(conversation: &[Value], reviews: &[Value], lines: &[Value]) -> Ve
             Some(thread) => thread.notes.push(note),
             None => found.push(Discussion {
                 id: root,
+                node: String::new(),
                 notes: vec![note],
             }),
         }
@@ -451,6 +772,25 @@ pub fn threads(conversation: &[Value], reviews: &[Value], lines: &[Value]) -> Ve
         at(a).cmp(&at(b))
     });
     found
+}
+
+/// Says of the threads on lines which are resolved, and how to change it.
+/// `known`: as GraphQL gives them.
+fn resolvable(threads: &mut [Discussion], known: &[Value]) {
+    for k in known {
+        let first = k["comments"]["nodes"][0]["databaseId"].as_u64();
+        let root = first.map(|id| id.to_string()).unwrap_or_default();
+        if root.is_empty() {
+            continue;
+        }
+        if let Some(thread) = threads.iter_mut().find(|t| t.id == root) {
+            thread.node = text_of(k, "id");
+            if let Some(note) = thread.notes.first_mut() {
+                note.resolvable = true;
+                note.resolved = k["isResolved"] == true;
+            }
+        }
+    }
 }
 
 /// What GitHub says went wrong.
@@ -504,6 +844,8 @@ pub struct Client {
     token: String,
     /// `owner/name`.
     project: String,
+    /// The address of the GraphQL API.
+    graphql: String,
 }
 
 /// An answer: its text, whether more pages follow, and where it sends.
@@ -538,10 +880,11 @@ impl Client {
         if !server.starts_with("https://") && !local {
             return Err(Error::Network(t!("gh.err_https").to_string()));
         }
-        let base = if server == "https://github.com" {
-            "https://api.github.com".to_string()
+        let (base, graphql) = if server == "https://github.com" {
+            let base = "https://api.github.com";
+            (base.to_string(), format!("{base}/graphql"))
         } else {
-            format!("{server}/api/v3")
+            (format!("{server}/api/v3"), format!("{server}/api/graphql"))
         };
         let builder = reqwest::Client::builder()
             .timeout(TIMEOUT)
@@ -555,14 +898,36 @@ impl Client {
             base,
             token: token.trim().to_string(),
             project: encode(project),
+            graphql,
         })
     }
 
+    /// The same server, another of its repositories.
+    pub fn of(&self, project: &str) -> Client {
+        Client {
+            project: encode(project),
+            ..self.clone()
+        }
+    }
+
     async fn send(&self, method: Method, path: &str, body: Option<Value>) -> Result<Answer, Error> {
+        let url = format!("{}{path}", self.base);
+        self.send_as(method, url, body, "application/vnd.github+json")
+            .await
+    }
+
+    /// The same, the answer in the form `accept` says.
+    async fn send_as(
+        &self,
+        method: Method,
+        url: String,
+        body: Option<Value>,
+        accept: &str,
+    ) -> Result<Answer, Error> {
         let mut request = self
             .http
-            .request(method, format!("{}{path}", self.base))
-            .header("accept", "application/vnd.github+json")
+            .request(method, url)
+            .header("accept", accept)
             .header("x-github-api-version", "2022-11-28")
             .bearer_auth(&self.token);
         if let Some(body) = body {
@@ -619,8 +984,40 @@ impl Client {
         self.send(method, path, body).await.map(|_| ())
     }
 
+    /// Asks the other API: what only it does.
+    async fn graph(&self, query: &str, variables: Value) -> Result<Value, Error> {
+        let answer = self
+            .send_as(
+                Method::POST,
+                self.graphql.clone(),
+                Some(json!({"query": query, "variables": variables})),
+                "application/json",
+            )
+            .await?;
+        let mut value: Value =
+            serde_json::from_str(&answer.text).map_err(|e| Error::Network(e.to_string()))?;
+        // It refuses with a status that says all went well.
+        match value["errors"].as_array().filter(|e| !e.is_empty()) {
+            Some(errors) => {
+                let said: Vec<String> = errors.iter().map(|e| text_of(e, "message")).collect();
+                Err(Error::Server(422, said.join(" — ")))
+            }
+            None => Ok(value["data"].take()),
+        }
+    }
+
     /// Every page of a list, or of the list under `key`. `path` has a `?`.
     async fn list(&self, path: &str, key: Option<&str>, pages: u32) -> Result<Vec<Value>, Error> {
+        self.list_more(path, key, pages).await.map(|(all, _)| all)
+    }
+
+    /// The same, and whether there are more after those pages.
+    async fn list_more(
+        &self,
+        path: &str,
+        key: Option<&str>,
+        pages: u32,
+    ) -> Result<(Vec<Value>, bool), Error> {
         let mut all = Vec::new();
         for page in 1..=pages {
             let answer = self
@@ -638,10 +1035,10 @@ impl Client {
             };
             all.extend(items.cloned().unwrap_or_default());
             if !answer.more {
-                break;
+                return Ok((all, false));
             }
         }
-        Ok(all)
+        Ok((all, true))
     }
 
     fn at(&self, rest: &str) -> String {
@@ -658,8 +1055,23 @@ impl Client {
 
     pub async fn project(&self) -> Result<ProjectInfo, Error> {
         let v = self.call(Method::GET, &self.at(""), None).await?;
+        // Not said to who can't change them: all may be allowed.
+        let allowed = |key: &str| v[key].as_bool() != Some(false);
+        let keys = [
+            "allow_merge_commit",
+            "allow_squash_merge",
+            "allow_rebase_merge",
+        ];
         Ok(ProjectInfo {
             default_branch: v["default_branch"].as_str().map(str::to_string),
+            methods: METHODS
+                .into_iter()
+                .zip(keys)
+                .filter(|(_, key)| allowed(key))
+                .map(|(method, _)| method)
+                .collect(),
+            deletes_branches: v["delete_branch_on_merge"] == true,
+            parent: v["parent"]["full_name"].as_str().map(str::to_string),
         })
     }
 
@@ -676,21 +1088,51 @@ impl Client {
 
     // ─── Pull requests ──────────────────────────────────────────────────
 
-    /// `state`: `opened`, `merged`, `closed` or `all`, latest changed first.
-    pub async fn merge_requests(&self, state: &str) -> Result<Vec<MergeRequest>, Error> {
-        // GitHub knows open and closed: merged are among the closed.
-        let asked = match state {
-            "opened" => "open",
-            "all" => "all",
-            _ => "closed",
+    /// Those wanted, latest changed first, and whether there are more. Those
+    /// a search finds come without their branches.
+    pub async fn merge_requests(
+        &self,
+        wanted: &Wanted,
+    ) -> Result<(Vec<MergeRequest>, bool), Error> {
+        let search = wanted.search.trim();
+        if let Ok(number) = search.trim_start_matches('#').parse::<u64>() {
+            return match self.merge_request(number).await {
+                Ok(found) => Ok((vec![found], false)),
+                Err(Error::Server(404, _)) => Ok((Vec::new(), false)),
+                Err(error) => Err(error),
+            };
+        }
+        let state = wanted.state.as_str();
+        let plain = search.is_empty() && !wanted.mine && !wanted.review;
+        let (path, key) = if plain && matches!(state, "opened" | "all") {
+            let state = if state == "all" { "all" } else { "open" };
+            let path = format!("/pulls?state={state}&sort=updated&direction=desc");
+            (self.at(&path), None)
+        } else {
+            let mut query = format!("repo:{} is:pr", self.project);
+            query.push_str(match state {
+                "opened" => " is:open",
+                "merged" => " is:merged",
+                "closed" => " is:closed is:unmerged",
+                _ => "",
+            });
+            if wanted.mine {
+                query.push_str(" author:@me");
+            }
+            if wanted.review {
+                query.push_str(" review-requested:@me");
+            }
+            if !search.is_empty() {
+                query.push_str(&format!(" {search}"));
+            }
+            let query = encode(&query);
+            (
+                format!("/search/issues?q={query}&sort=updated&order=desc"),
+                Some("items"),
+            )
         };
-        let path = self.at(&format!("/pulls?state={asked}&sort=updated&direction=desc"));
-        let found = self.list(&path, None, 2).await?;
-        Ok(found
-            .iter()
-            .map(request_of)
-            .filter(|m| state == "all" || m.state == state)
-            .collect())
+        let (found, more) = self.list_more(&path, key, wanted.pages.max(1)).await?;
+        Ok((found.iter().map(request_of).collect(), more))
     }
 
     pub async fn merge_request(&self, number: u64) -> Result<MergeRequest, Error> {
@@ -699,19 +1141,115 @@ impl Client {
         ))
     }
 
+    /// Makes it; who reads it and its labels are given after (`around`).
     pub async fn create(&self, new: &NewMergeRequest) -> Result<MergeRequest, Error> {
-        let body = json!({
-            "head": new.source.trim(),
+        // The branch of a fork is named with its owner.
+        let head = match new.from.split_once('/') {
+            Some((owner, _)) => format!("{owner}:{}", new.source.trim()),
+            None => new.source.trim().to_string(),
+        };
+        let mut body = json!({
+            "head": head,
             "base": new.target.trim(),
             "title": new.title.trim(),
             "body": new.description,
             "draft": new.draft,
         });
+        if !new.from.is_empty() {
+            // Two forks of one owner have the same name of branch.
+            let name = new.from.split_once('/').map_or("", |(_, name)| name);
+            body["head_repo"] = json!(name);
+        }
         Ok(request_of(
             &self
                 .call(Method::POST, &self.at("/pulls"), Some(body))
                 .await?,
         ))
+    }
+
+    /// Makes who reads it and its labels those given.
+    pub async fn around(
+        &self,
+        before: &MergeRequest,
+        reviewers: &[User],
+        labels: &[String],
+    ) -> Result<(), Error> {
+        let names = |of: &[User], but: &[User]| -> Vec<String> {
+            of.iter()
+                .filter(|u| !but.iter().any(|b| b.username == u.username))
+                .map(|u| u.username.clone())
+                .collect()
+        };
+        let path = format!("{}/requested_reviewers", self.pr(before.iid));
+        for (method, who) in [
+            (Method::POST, names(reviewers, &before.reviewers)),
+            (Method::DELETE, names(&before.reviewers, reviewers)),
+        ] {
+            if !who.is_empty() {
+                self.act(method, &path, Some(json!({ "reviewers": who })))
+                    .await?;
+            }
+        }
+        if labels != before.labels {
+            let path = self.at(&format!("/issues/{}/labels", before.iid));
+            self.act(Method::PUT, &path, Some(json!({ "labels": labels })))
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn edit(&self, before: &MergeRequest, to: &Edited) -> Result<(), Error> {
+        let mut body = json!({"title": to.title.trim(), "body": to.description});
+        if to.target != before.target_branch {
+            body["base"] = json!(to.target);
+        }
+        self.act(Method::PATCH, &self.pr(before.iid), Some(body))
+            .await?;
+        self.around(before, &to.reviewers, &to.labels).await
+    }
+
+    pub async fn set_draft(&self, node: &str, draft: bool) -> Result<(), Error> {
+        let verb = if draft {
+            "convertPullRequestToDraft"
+        } else {
+            "markPullRequestReadyForReview"
+        };
+        let query = format!(
+            "mutation($id: ID!) {{ {verb}(input: {{pullRequestId: $id}}) {{ clientMutationId }} }}"
+        );
+        self.graph(&query, json!({ "id": node })).await.map(|_| ())
+    }
+
+    /// Merges the target into its branch, in the background. `sha`: the head
+    /// that was looked at.
+    pub async fn update_branch(&self, number: u64, sha: &str) -> Result<(), Error> {
+        self.act(
+            Method::PUT,
+            &format!("{}/update-branch", self.pr(number)),
+            Some(json!({ "expected_head_sha": sha })),
+        )
+        .await
+    }
+
+    /// How many commits of the target it does not have.
+    pub async fn behind(&self, target: &str, sha: &str) -> Result<u64, Error> {
+        let found = self.compare(target, sha).await?;
+        Ok(found["behind_by"].as_u64().unwrap_or(0))
+    }
+
+    /// Who can be asked to read a pull request.
+    pub async fn people(&self) -> Result<Vec<User>, Error> {
+        // The first is only for who can push.
+        let found = match self.list(&self.at("/collaborators?"), None, 3).await {
+            Ok(found) => found,
+            Err(_) => self.list(&self.at("/assignees?"), None, 3).await?,
+        };
+        Ok(found.iter().map(user_of).collect())
+    }
+
+    pub async fn labels(&self) -> Result<Vec<String>, Error> {
+        let found = self.list(&self.at("/labels?"), None, 3).await?;
+        Ok(found.iter().map(|l| text_of(l, "name")).collect())
     }
 
     pub async fn set_open(&self, number: u64, open: bool) -> Result<(), Error> {
@@ -733,11 +1271,10 @@ impl Client {
         how: &MergeOptions,
         branch: Option<&str>,
     ) -> Result<(), Error> {
-        let method = if how.squash { "squash" } else { "merge" };
         self.act(
             Method::PUT,
             &format!("{}/merge", self.pr(number)),
-            Some(json!({ "sha": sha, "merge_method": method })),
+            Some(json!({ "sha": sha, "merge_method": how.method })),
         )
         .await?;
         match branch.filter(|_| how.remove_source) {
@@ -776,6 +1313,16 @@ impl Client {
         .await
     }
 
+    /// Takes back a review: GitHub wants to know why.
+    pub async fn dismiss(&self, number: u64, review: u64, why: &str) -> Result<(), Error> {
+        self.act(
+            Method::PUT,
+            &format!("{}/reviews/{review}/dismissals", self.pr(number)),
+            Some(json!({ "message": why })),
+        )
+        .await
+    }
+
     pub async fn diffs(&self, number: u64) -> Result<Vec<FileDiff>, Error> {
         let path = format!("{}/files?", self.pr(number));
         Ok(self
@@ -786,21 +1333,108 @@ impl Client {
             .collect())
     }
 
-    pub async fn discussions(&self, number: u64) -> Result<Vec<Discussion>, Error> {
-        let conversation = self
-            .list(
-                &self.at(&format!("/issues/{number}/comments?")),
-                None,
-                MAX_PAGES,
-            )
+    async fn compare(&self, base: &str, head: &str) -> Result<Value, Error> {
+        let path = self.at(&format!(
+            "/compare/{}...{}?per_page=1",
+            encode(base),
+            encode(head)
+        ));
+        self.call(Method::GET, &path, None).await
+    }
+
+    /// The commit two others have in common: what the diff of a pull request
+    /// is from.
+    pub async fn merge_base(&self, base: &str, head: &str) -> Result<String, Error> {
+        let found = self.compare(base, head).await?;
+        Ok(text_of(&found["merge_base_commit"], "sha"))
+    }
+
+    /// The text of a file at a commit.
+    pub async fn file(&self, path: &str, sha: &str) -> Result<String, Error> {
+        let path = self.at(&format!("/contents/{}?ref={}", encode(path), encode(sha)));
+        let url = format!("{}{path}", self.base);
+        let answer = self
+            .send_as(Method::GET, url, None, "application/vnd.github.raw+json")
             .await?;
-        let reviews = self
-            .list(&format!("{}/reviews?", self.pr(number)), None, MAX_PAGES)
-            .await?;
-        let lines = self
-            .list(&format!("{}/comments?", self.pr(number)), None, MAX_PAGES)
-            .await?;
-        Ok(threads(&conversation, &reviews, &lines))
+        Ok(answer.text)
+    }
+
+    /// The comments, and what each reviewer said last.
+    pub async fn discussions(&self, number: u64) -> Result<(Vec<Discussion>, Vec<Verdict>), Error> {
+        let conversation = self.at(&format!("/issues/{number}/comments?"));
+        let (reviews, lines) = (self.pr(number), self.pr(number));
+        let (reviews, lines) = (format!("{reviews}/reviews?"), format!("{lines}/comments?"));
+        let (conversation, reviews, lines, known) = tokio::join!(
+            self.list(&conversation, None, MAX_PAGES),
+            self.list(&reviews, None, MAX_PAGES),
+            self.list(&lines, None, MAX_PAGES),
+            self.line_threads(number),
+        );
+        let (reviews, lines) = (reviews?, lines?);
+        let mut found = threads(&conversation?, &reviews, &lines);
+        // A token that can't ask: the threads are read, not resolved.
+        resolvable(&mut found, &known.unwrap_or_default());
+        Ok((found, verdicts(&reviews)))
+    }
+
+    /// The threads on lines, as GraphQL has them.
+    async fn line_threads(&self, number: u64) -> Result<Vec<Value>, Error> {
+        let (owner, name) = self.project.split_once('/').unwrap_or_default();
+        let query = "query($owner: String!, $name: String!, $number: Int!, $after: String) {
+            repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                reviewThreads(first: 100, after: $after) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { id isResolved comments(first: 1) { nodes { databaseId } } }
+                } } } }";
+        let mut all = Vec::new();
+        let mut after = Value::Null;
+        for _ in 0..MAX_PAGES {
+            let variables = json!({"owner": owner, "name": name, "number": number, "after": after});
+            let found = self.graph(query, variables).await?;
+            let found = &found["repository"]["pullRequest"]["reviewThreads"];
+            all.extend(found["nodes"].as_array().cloned().unwrap_or_default());
+            if found["pageInfo"]["hasNextPage"] != true {
+                break;
+            }
+            after = found["pageInfo"]["endCursor"].clone();
+        }
+        Ok(all)
+    }
+
+    /// `node`: the name of the thread in GraphQL.
+    pub async fn resolve(&self, node: &str, resolved: bool) -> Result<(), Error> {
+        let verb = if resolved {
+            "resolveReviewThread"
+        } else {
+            "unresolveReviewThread"
+        };
+        let query = format!(
+            "mutation($id: ID!) {{ {verb}(input: {{threadId: $id}}) {{ clientMutationId }} }}"
+        );
+        self.graph(&query, json!({ "id": node })).await.map(|_| ())
+    }
+
+    /// A new thread on a line of the diff, as it is at the commit `sha`.
+    pub async fn comment_line(
+        &self,
+        number: u64,
+        sha: &str,
+        line: &Line,
+        body: &str,
+    ) -> Result<(), Error> {
+        let (at, side) = match line.new {
+            Some(new) => (Some(new), "RIGHT"),
+            None => (line.old, "LEFT"),
+        };
+        self.act(
+            Method::POST,
+            &format!("{}/comments", self.pr(number)),
+            Some(
+                json!({"body": body, "commit_id": sha, "path": line.new_path,
+                        "line": at, "side": side}),
+            ),
+        )
+        .await
     }
 
     pub async fn comment(&self, number: u64, body: &str) -> Result<(), Error> {
@@ -821,23 +1455,57 @@ impl Client {
 
     // ─── GitHub Actions ─────────────────────────────────────────────────
 
-    async fn runs(&self, query: &str) -> Result<Vec<Pipeline>, Error> {
+    async fn runs(&self, query: &str, pages: u32) -> Result<(Vec<Pipeline>, bool), Error> {
         let path = self.at(&format!("/actions/runs?{query}"));
-        Ok(self
-            .list(&path, Some("workflow_runs"), 1)
-            .await?
-            .iter()
-            .map(run_of)
-            .collect())
+        let (found, more) = self.list_more(&path, Some("workflow_runs"), pages).await?;
+        Ok((found.iter().map(run_of).collect(), more))
     }
 
     /// The runs for the commit at the head of a pull request.
     pub async fn commit_pipelines(&self, sha: &str) -> Result<Vec<Pipeline>, Error> {
-        self.runs(&format!("head_sha={}", encode(sha))).await
+        let query = format!("head_sha={}", encode(sha));
+        self.runs(&query, 1).await.map(|(found, _)| found)
     }
 
-    pub async fn pipelines(&self) -> Result<Vec<Pipeline>, Error> {
-        self.runs("exclude_pull_requests=false").await
+    /// The latest runs, and whether there are more.
+    pub async fn pipelines(&self, pages: u32) -> Result<(Vec<Pipeline>, bool), Error> {
+        self.runs("exclude_pull_requests=false", pages.max(1)).await
+    }
+
+    pub async fn pipeline(&self, run: u64) -> Result<Pipeline, Error> {
+        let path = self.at(&format!("/actions/runs/{run}"));
+        Ok(run_of(&self.call(Method::GET, &path, None).await?))
+    }
+
+    /// What others than GitHub Actions say of a commit: the checks of apps,
+    /// and the statuses given the old way.
+    pub async fn checks(&self, sha: &str) -> Vec<Check> {
+        let at = self.at(&format!("/commits/{}", encode(sha)));
+        let (runs, statuses) = (format!("{at}/check-runs?"), format!("{at}/status?"));
+        let (runs, statuses) = tokio::join!(
+            self.list(&runs, Some("check_runs"), MAX_PAGES),
+            self.list(&statuses, Some("statuses"), MAX_PAGES),
+        );
+        let runs = runs.unwrap_or_default();
+        let apps = runs
+            .iter()
+            .filter(|c| c["app"]["slug"] != "github-actions")
+            .map(|c| Check {
+                name: text_of(c, "name"),
+                status: status_of(c),
+                web_url: c["details_url"]
+                    .as_str()
+                    .or_else(|| c["html_url"].as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            });
+        let statuses = statuses.unwrap_or_default();
+        let old = statuses.iter().map(|c| Check {
+            name: text_of(c, "context"),
+            status: status_of(&json!({ "status": c["state"] })),
+            web_url: text_of(c, "target_url"),
+        });
+        apps.chain(old).collect()
     }
 
     pub async fn jobs(&self, run: u64) -> Result<Vec<Job>, Error> {
@@ -850,33 +1518,58 @@ impl Client {
             .collect())
     }
 
-    pub async fn workflows(&self) -> Result<Vec<Workflow>, Error> {
+    /// The workflows that can be started by hand, with what they ask for, as
+    /// their files on the branch `reference` say.
+    pub async fn workflows(&self, reference: &str) -> Result<Vec<Workflow>, Error> {
         let found = self
             .list(&self.at("/actions/workflows?"), Some("workflows"), 1)
             .await?;
-        Ok(found
-            .iter()
-            .filter_map(|w| serde_json::from_value::<Workflow>(w.clone()).ok())
-            .filter(|w| w.state == "active")
-            .collect())
+        let mut reading = tokio::task::JoinSet::new();
+        for (at, w) in found.iter().enumerate() {
+            let Ok(mut workflow) = serde_json::from_value::<Workflow>(w.clone()) else {
+                continue;
+            };
+            // Those of GitHub itself have no file.
+            if workflow.state != "active" || !workflow.path.starts_with(".github/") {
+                continue;
+            }
+            let (client, reference) = (self.clone(), reference.to_string());
+            reading.spawn(async move {
+                let file = client.file(&workflow.path, &reference).await.ok()?;
+                workflow.inputs = inputs_of(&file)?;
+                Some((at, workflow))
+            });
+        }
+        let mut all: Vec<(usize, Workflow)> =
+            reading.join_all().await.into_iter().flatten().collect();
+        all.sort_by_key(|(at, _)| *at);
+        Ok(all.into_iter().map(|(_, w)| w).collect())
     }
 
-    /// Starts a workflow by hand (it must say `workflow_dispatch`).
-    pub async fn run_workflow(&self, workflow: u64, reference: &str) -> Result<(), Error> {
+    pub async fn run_workflow(
+        &self,
+        workflow: u64,
+        reference: &str,
+        inputs: &[(String, String)],
+    ) -> Result<(), Error> {
+        let inputs: serde_json::Map<String, Value> = inputs
+            .iter()
+            .map(|(name, value)| (name.clone(), json!(value)))
+            .collect();
         self.act(
             Method::POST,
             &self.at(&format!("/actions/workflows/{workflow}/dispatches")),
-            Some(json!({ "ref": reference.trim() })),
+            Some(json!({ "ref": reference.trim(), "inputs": inputs })),
         )
         .await
     }
 
-    /// `retry` (the jobs that failed) or `cancel`.
+    /// `retry` (the jobs that failed), `rerun` (all) or `cancel`.
     pub async fn pipeline_action(&self, run: u64, action: &str) -> Result<(), Error> {
         let verb = if action == "retry" {
             "rerun-failed-jobs"
         } else {
-            "cancel"
+            action
         };
         let path = self.at(&format!("/actions/runs/{run}/{verb}"));
         self.act(Method::POST, &path, None).await
@@ -914,9 +1607,12 @@ impl Client {
 
     // ─── Tags ───────────────────────────────────────────────────────────
 
-    pub async fn tags(&self) -> Result<Vec<Tag>, Error> {
-        let found = self.list(&self.at("/tags?"), None, 2).await?;
-        Ok(found
+    /// The tags, and whether there are more.
+    pub async fn tags(&self, pages: u32) -> Result<(Vec<Tag>, bool), Error> {
+        let (found, more) = self
+            .list_more(&self.at("/tags?"), None, pages.max(1))
+            .await?;
+        let tags = found
             .iter()
             .map(|t| Tag {
                 name: text_of(t, "name"),
@@ -927,7 +1623,45 @@ impl Client {
                     title: String::new(),
                 },
             })
-            .collect())
+            .collect();
+        Ok((tags, more))
+    }
+
+    pub async fn releases(&self) -> Result<Vec<Release>, Error> {
+        let found = self.list(&self.at("/releases?"), None, MAX_PAGES).await?;
+        Ok(found.iter().map(release_of).collect())
+    }
+
+    /// Publishes a tag, or changes what it was published with.
+    pub async fn release(&self, new: &NewRelease) -> Result<(), Error> {
+        let mut body = json!({"tag_name": new.tag, "name": new.name.trim(),
+                              "body": new.notes, "prerelease": new.prerelease});
+        match new.known {
+            Some(id) => {
+                let path = self.at(&format!("/releases/{id}"));
+                self.act(Method::PATCH, &path, Some(body)).await
+            }
+            None => {
+                body["draft"] = json!(false);
+                self.act(Method::POST, &self.at("/releases"), Some(body))
+                    .await
+            }
+        }
+    }
+
+    /// The notes GitHub writes by itself: the pull requests since the last
+    /// release.
+    pub async fn release_notes(&self, tag: &str) -> Result<String, Error> {
+        let path = self.at("/releases/generate-notes");
+        let body = json!({ "tag_name": tag });
+        let found = self.call(Method::POST, &path, Some(body)).await?;
+        Ok(text_of(&found, "body"))
+    }
+
+    /// The tag stays.
+    pub async fn delete_release(&self, id: u64) -> Result<(), Error> {
+        self.act(Method::DELETE, &self.at(&format!("/releases/{id}")), None)
+            .await
     }
 
     /// A tag at `reference`; with a message it is annotated.
@@ -1075,31 +1809,320 @@ mod tests {
     }
 
     #[test]
-    fn merged_pull_requests_are_told_from_the_closed_ones() {
-        let body = r#"[{"number": 1, "state": "closed", "merged_at": "2026-01-01T00:00:00Z",
+    fn the_open_ones_are_listed_with_their_branches() {
+        let body = r#"[{"number": 1, "state": "open",
               "head": {"ref": "a", "sha": "s", "repo": {"full_name": "me/app"}},
-              "base": {"ref": "main", "repo": {"full_name": "me/app"}}},
-             {"number": 2, "state": "closed", "merged_at": null,
+              "base": {"ref": "main", "repo": {"full_name": "me/app"}},
+              "requested_reviewers": [{"login": "bob"}], "labels": [{"name": "bug"}]},
+             {"number": 2, "state": "open",
               "head": {"ref": "b", "repo": {"full_name": "other/app"}},
               "base": {"ref": "main", "repo": {"full_name": "me/app"}}}]"#;
-        let server = mock::serve(vec![(200, "", body), (200, "", body)]);
+        let server = mock::serve(vec![(200, "Link: <x>; rel=\"next\"\r\n", body)]);
+        let wanted = Wanted {
+            state: "opened".into(),
+            ..Wanted::default()
+        };
+        let (found, more) = block(client(&server).merge_requests(&wanted)).unwrap();
+        assert!(more && found[0].same_repository);
+        assert_eq!(found[0].reviewers[0].username, "bob");
+        assert_eq!(found[0].labels, ["bug"]);
+        assert!(!found[1].same_repository, "a fork's branch is not ours");
+        assert!(!found[0].checking, "a list does not say");
+        assert!(server.lines()[0].starts_with("GET /api/v3/repos/me/app/pulls?state=open"));
+    }
+
+    #[test]
+    fn those_merged_mine_or_with_words_are_searched_for() {
+        let merged = r#"{"items": [{"number": 1, "state": "closed",
+            "pull_request": {"merged_at": "2026-01-01T00:00:00Z"}}]}"#;
+        let server = mock::serve(vec![
+            (200, "", merged),
+            (200, "", r#"{"items": []}"#),
+            (200, "", r#"{"number": 12, "mergeable": null}"#),
+            (404, "", r#"{"message": "Not Found"}"#),
+        ]);
         let api = client(&server);
-        let merged = block(api.merge_requests("merged")).unwrap();
-        assert_eq!(merged.len(), 1);
-        assert!(merged[0].same_repository);
-        let closed = block(api.merge_requests("closed")).unwrap();
-        assert_eq!(closed[0].iid, 2);
-        assert!(!closed[0].same_repository, "a fork's branch is not ours");
-        assert!(server.lines()[0].starts_with("GET /api/v3/repos/me/app/pulls?state=closed"));
+        let mut wanted = Wanted {
+            state: "merged".into(),
+            ..Wanted::default()
+        };
+        let (found, _) = block(api.merge_requests(&wanted)).unwrap();
+        assert_eq!(found[0].state, "merged");
+        wanted = Wanted {
+            state: "opened".into(),
+            review: true,
+            search: "two words".into(),
+            ..Wanted::default()
+        };
+        block(api.merge_requests(&wanted)).unwrap();
+        wanted.search = "#12".into();
+        let (found, _) = block(api.merge_requests(&wanted)).unwrap();
+        assert!(found[0].iid == 12 && found[0].checking);
+        assert_eq!(block(api.merge_requests(&wanted)), Ok((Vec::new(), false)));
+        let lines = server.lines();
+        assert!(lines[0].starts_with(
+            "GET /api/v3/search/issues?q=repo%3Ame/app%20is%3Apr%20is%3Amerged&sort=updated"
+        ));
+        assert!(lines[1].contains("is%3Aopen%20review-requested%3A%40me%20two%20words&"));
+        assert_eq!(lines[2], "GET /api/v3/repos/me/app/pulls/12");
+    }
+
+    #[test]
+    fn the_ways_to_merge_are_those_allowed() {
+        let server = mock::serve(vec![
+            (
+                200,
+                "",
+                r#"{"default_branch": "main", "allow_merge_commit": false,
+                    "allow_squash_merge": true, "allow_rebase_merge": true,
+                    "delete_branch_on_merge": true, "parent": {"full_name": "team/app"}}"#,
+            ),
+            (200, "", r#"{"default_branch": "main"}"#),
+        ]);
+        let api = client(&server);
+        let info = block(api.project()).unwrap();
+        assert_eq!(info.methods, ["squash", "rebase"]);
+        assert!(info.deletes_branches);
+        assert_eq!(info.parent.as_deref(), Some("team/app"));
+        // Not said without the rights: all may be.
+        assert_eq!(block(api.project()).unwrap().methods, METHODS);
+    }
+
+    #[test]
+    fn from_a_fork_the_branch_is_named_with_its_owner() {
+        let server = mock::serve(vec![(201, "", r#"{"number": 4}"#), (200, "", "{}")]);
+        let api = client(&server);
+        let new = NewMergeRequest {
+            from: "ada/app".into(),
+            source: "topic".into(),
+            labels: vec!["bug".into()],
+            ..NewMergeRequest::default()
+        };
+        let made = block(api.create(&new)).unwrap();
+        block(api.around(&made, &new.reviewers, &new.labels)).unwrap();
+        let asked = server.asked.lock().unwrap().clone();
+        let sent: Value = serde_json::from_str(&asked[0].body).unwrap();
+        assert_eq!(sent["head"], "ada:topic");
+        assert_eq!(asked[1].line, "PUT /api/v3/repos/me/app/issues/4/labels");
+        assert_eq!(asked.len(), 2, "nobody to ask");
+    }
+
+    #[test]
+    fn an_edit_asks_the_new_reviewers_and_frees_the_others() {
+        let server = mock::serve(vec![(200, "", "{}"); 3]);
+        let user = |name: &str| User {
+            username: name.into(),
+            ..User::default()
+        };
+        let before = MergeRequest {
+            iid: 4,
+            target_branch: "main".into(),
+            reviewers: vec![user("ada"), user("bob")],
+            ..MergeRequest::default()
+        };
+        let to = Edited {
+            title: " t ".into(),
+            target: "main".into(),
+            reviewers: vec![user("bob"), user("eve")],
+            ..Edited::default()
+        };
+        block(client(&server).edit(&before, &to)).unwrap();
+        let asked = server.asked.lock().unwrap().clone();
+        assert_eq!(asked[0].body, r#"{"body":"","title":"t"}"#);
+        assert!(asked[1].line.starts_with("POST ") && asked[1].body.contains("eve"));
+        assert!(asked[2].line.starts_with("DELETE ") && asked[2].body.contains("ada"));
+        assert!(!asked[2].body.contains("bob"));
+    }
+
+    #[test]
+    fn the_other_api_says_no_with_a_status_that_says_yes() {
+        let server = mock::serve(vec![
+            (200, "", r#"{"data": {}}"#),
+            (200, "", r#"{"data": null, "errors": [{"message": "no"}]}"#),
+        ]);
+        let api = client(&server);
+        block(api.set_draft("PR_1", false)).unwrap();
+        assert_eq!(
+            block(api.resolve("T1", true)),
+            Err(Error::Server(422, "no".into()))
+        );
+        let asked = server.asked.lock().unwrap().clone();
+        assert_eq!(asked[0].line, "POST /api/graphql");
+        assert!(asked[0].body.contains("markPullRequestReadyForReview"));
+        assert!(asked[1].body.contains("resolveReviewThread") && asked[1].body.contains("T1"));
+    }
+
+    #[test]
+    fn a_line_is_commented_on_its_side() {
+        let server = mock::serve(vec![(201, "", "{}"); 2]);
+        let api = client(&server);
+        let mut line = Line {
+            old_path: "old".into(),
+            new_path: "new".into(),
+            old: Some(3),
+            new: Some(4),
+        };
+        block(api.comment_line(1, "abc", &line, "why?")).unwrap();
+        line.new = None;
+        block(api.comment_line(1, "abc", &line, "why?")).unwrap();
+        let asked = server.asked.lock().unwrap().clone();
+        let sent: Vec<Value> = asked
+            .iter()
+            .map(|a| serde_json::from_str(&a.body).unwrap())
+            .collect();
+        assert_eq!(
+            sent[0],
+            json!({"body": "why?", "commit_id": "abc", "path": "new", "line": 4, "side": "RIGHT"})
+        );
+        assert_eq!(
+            (&sent[1]["line"], &sent[1]["side"]),
+            (&json!(3), &json!("LEFT"))
+        );
+    }
+
+    #[test]
+    fn only_the_lines_of_the_diff_take_a_comment() {
+        let file = FileDiff {
+            diff: "@@ -10,3 +10,3 @@ fn x\n a\n-b\n+c\n d\n@@ -30 +30,2 @@\n e\n+f".into(),
+            ..FileDiff::default()
+        };
+        let has = |old, new| file.has_line(old, new);
+        assert!(has(Some(10), Some(10)) && has(None, Some(11)) && has(Some(11), None));
+        assert!(has(Some(12), Some(12)) && has(None, Some(31)));
+        assert!(!has(Some(9), Some(9)) && !has(None, Some(13)) && !has(Some(31), None));
+        assert!(FileDiff::default().has_line(None, Some(1)), "not known");
+    }
+
+    #[test]
+    fn what_each_said_last_counts() {
+        let review = |user: &str, state: &str| json!({"id": 1, "user": {"login": user}, "state": state, "commit_id": "c"});
+        let found = verdicts(&[
+            review("ada", "CHANGES_REQUESTED"),
+            review("bob", "APPROVED"),
+            review("ada", "APPROVED"),
+            review("ada", "COMMENTED"),
+            review("eve", "APPROVED"),
+            review("eve", "DISMISSED"),
+        ]);
+        let said: Vec<_> = found
+            .iter()
+            .map(|v| (v.user.as_str(), v.approved))
+            .collect();
+        assert_eq!(said, [("bob", true), ("ada", true)]);
+    }
+
+    #[test]
+    fn the_checks_are_those_of_others_than_actions() {
+        let server = mock::serve(vec![
+            (
+                200,
+                "",
+                r#"{"check_runs": [
+                    {"name": "build", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+                    {"name": "codecov", "status": "in_progress", "app": {"slug": "codecov"}, "details_url": "https://x/c"}],
+                    "statuses": [{"context": "ci/jenkins", "state": "error", "target_url": "https://x/j"}]}"#
+            );
+            2
+        ]);
+        let found = block(client(&server).checks("abc"));
+        let said: Vec<_> = found
+            .iter()
+            .map(|c| (c.name.as_str(), c.status.as_str(), c.web_url.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("codecov", "running", "https://x/c"),
+                ("ci/jenkins", "failed", "https://x/j")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_workflow_says_whether_it_starts_by_hand_and_with_what() {
+        assert_eq!(inputs_of("on: push"), None);
+        assert_eq!(inputs_of("on: [push, workflow_dispatch]"), Some(Vec::new()));
+        assert_eq!(
+            inputs_of("on:\n  push:\n  workflow_dispatch:\n"),
+            Some(Vec::new())
+        );
+        assert_eq!(inputs_of("not: {a workflow"), None);
+        let found = inputs_of(
+            "on:
+  workflow_dispatch:
+    inputs:
+      version: {description: What to publish, required: true}
+      channel:
+        type: choice
+        options: [stable, beta]
+      sign: {type: boolean, default: true}
+      dry: {type: boolean}
+      count: {type: number, default: 3}
+",
+        )
+        .unwrap();
+        let said: Vec<_> = found
+            .iter()
+            .map(|i| (i.name.as_str(), i.value.as_str(), i.required))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("version", "", true),
+                ("channel", "stable", false),
+                ("sign", "true", false),
+                ("dry", "false", false),
+                ("count", "3", false)
+            ]
+        );
+        assert_eq!(found[0].about, "What to publish");
+        assert_eq!(
+            found[1].kind,
+            InputKind::Choice(vec!["stable".into(), "beta".into()])
+        );
+        assert_eq!(found[2].kind, InputKind::Yes);
+    }
+
+    #[test]
+    fn a_release_is_made_changed_and_deleted() {
+        let server = mock::serve(vec![(200, "", "{}"); 3]);
+        let api = client(&server);
+        let mut new = NewRelease {
+            tag: "v1".into(),
+            prerelease: true,
+            ..NewRelease::default()
+        };
+        block(api.release(&new)).unwrap();
+        new.known = Some(7);
+        block(api.release(&new)).unwrap();
+        block(api.delete_release(7)).unwrap();
+        let p = "/api/v3/repos/me/app/releases";
+        assert_eq!(
+            server.lines(),
+            [
+                format!("POST {p}"),
+                format!("PATCH {p}/7"),
+                format!("DELETE {p}/7")
+            ]
+        );
+        assert!(server.asked.lock().unwrap()[0]
+            .body
+            .contains("\"prerelease\":true"));
+    }
+
+    #[test]
+    fn a_server_asked_too_much_is_not_a_wrong_token() {
+        let limit = Error::Server(403, "API rate limit exceeded".into());
+        assert!(limit.passes() && Error::Server(502, String::new()).passes());
+        assert!(!Error::Server(403, "Resource protected by SSO".into()).passes());
     }
 
     #[test]
     fn a_merge_asks_for_the_commit_seen_then_deletes_the_branch() {
         let server = mock::serve(vec![(200, "", "{}"), (204, "", "")]);
         let how = MergeOptions {
-            squash: true,
+            method: "squash".into(),
             remove_source: true,
-            ..Default::default()
         };
         block(client(&server).merge(3, "abc", &how, Some("feat/x"))).unwrap();
         let asked = server.asked.lock().unwrap().clone();
@@ -1191,7 +2214,13 @@ mod tests {
             json!({"id": 10, "body": "why?", "path": "a.rs", "line": 3, "created_at": "2026-01-01"}),
             json!({"id": 11, "body": "because", "in_reply_to_id": 10, "path": "a.rs", "created_at": "2026-01-03"}),
         ];
-        let found = threads(&conversation, &reviews, &lines);
+        let mut found = threads(&conversation, &reviews, &lines);
+        resolvable(
+            &mut found,
+            &[json!({"id": "T1", "isResolved": true, "comments": {"nodes": [{"databaseId": 10}]}})],
+        );
+        assert!(found[0].resolved() && found[0].node == "T1");
+        assert!(!found[1].resolvable(), "the conversation is not");
         assert_eq!(found.len(), 3, "an empty comment review says nothing");
         assert_eq!(found[0].id, "10");
         assert_eq!(found[0].notes.len(), 2);
@@ -1214,13 +2243,30 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_read_at_a_commit_and_the_diff_starts_where_the_branches_parted() {
+        let server = mock::serve(vec![
+            (200, "", r#"{"merge_base_commit": {"sha": "ba5e01"}}"#),
+            (200, "", "fn main() {}\n"),
+        ]);
+        let api = client(&server);
+        assert_eq!(block(api.merge_base("main01", "feed01")).unwrap(), "ba5e01");
+        let text = block(api.file("src/(app)/a b.rs", "feed01")).unwrap();
+        assert_eq!(text, "fn main() {}\n");
+        let asked = server.asked.lock().unwrap().clone();
+        assert!(asked[0].line.contains("/compare/main01...feed01?"));
+        assert!(asked[1]
+            .line
+            .ends_with("/contents/src/%28app%29/a%20b.rs?ref=feed01"));
+    }
+
+    #[test]
     fn a_file_without_patch_that_changed_is_too_big_to_show() {
         let big = file_of(&json!({"filename": "x", "status": "modified", "changes": 9000}));
-        assert!(big.too_large);
+        assert!(big.too_large && big.left_out());
         let moved = file_of(
             &json!({"filename": "n", "previous_filename": "o", "status": "renamed", "changes": 0}),
         );
-        assert!(moved.renamed_file && !moved.too_large);
+        assert!(moved.renamed_file && !moved.left_out());
         assert!(moved.patch().contains("rename from o\nrename to n"));
     }
 }
