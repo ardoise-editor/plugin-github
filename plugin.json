@@ -4,11 +4,11 @@
     "en": "GitHub",
     "fr": "GitHub"
   },
-  "version": "1.1.0",
+  "version": "1.2.0",
   "api": 1,
   "description": {
-    "en": "The pull requests of the repository (list, make, read with files, diffs and comments, review, merge, close), the runs of GitHub Actions and the tags, in a tab of the Git panel",
-    "fr": "Les pull requests du dépôt (lister, créer, lire avec fichiers, diffs et commentaires, relire, fusionner, fermer), les exécutions de GitHub Actions et les étiquettes, dans un onglet du panneau Git"
+    "en": "The pull requests of the repository (list, make, read with files, diffs and comments, review, merge, close), the runs of GitHub Actions, the tags and the releases, in a tab of the Git panel",
+    "fr": "Les pull requests du dépôt (lister, créer, lire avec fichiers, diffs et commentaires, relire, fusionner, fermer), les exécutions de GitHub Actions, les étiquettes et les versions, dans un onglet du panneau Git"
   },
   "author": "Ardoise Editor",
   "repository": "ardoise-editor/plugin-github",
@@ -17,7 +17,8 @@
     "bin/github"
   ],
   "events": [
-    "active_file"
+    "active_file",
+    "workspace_changed"
   ],
   "contributes": {
     "commands": [

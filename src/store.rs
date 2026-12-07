@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::remote::Project;
+
 #[cfg(not(test))]
 const SERVICE: &str = "ardoise-github";
 
@@ -32,6 +34,10 @@ pub struct Server {
 pub struct Store {
     /// By the host of the remotes.
     pub servers: BTreeMap<String, Server>,
+    /// The project picked for a repository that has several (a fork and the
+    /// one it is of), by its folder.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub picked: BTreeMap<String, Project>,
 }
 
 fn file() -> Option<PathBuf> {
@@ -61,12 +67,41 @@ impl Store {
         crate::fsutil::write_atomic(&path, json.as_bytes(), true).map_err(|e| e.to_string())
     }
 
-    pub fn address(&self, host: &str) -> String {
+    /// The name a project's server is kept under: the alias of ssh when it
+    /// has a token of its own, else the host.
+    pub fn key(&self, project: &Project) -> String {
+        if !project.alias.is_empty() && self.servers.contains_key(&project.alias) {
+            project.alias.clone()
+        } else {
+            project.host.clone()
+        }
+    }
+
+    /// The address of the web interface of a project's server.
+    pub fn address_of(&self, project: &Project) -> String {
+        self.custom_address(&self.key(project))
+            .unwrap_or_else(|| format!("https://{}", project.host))
+    }
+
+    /// The address typed for a server, if one was.
+    pub fn custom_address(&self, host: &str) -> Option<String> {
         self.servers
             .get(host)
-            .map(|s| s.address.trim())
+            .map(|s| s.address.trim().to_string())
             .filter(|a| !a.is_empty())
-            .map_or_else(|| format!("https://{host}"), str::to_string)
+    }
+
+    /// Forgets every server, in the keychain too.
+    pub fn forget_all(&mut self) {
+        let hosts: Vec<String> = self.servers.keys().cloned().collect();
+        for host in hosts {
+            self.forget(&host);
+        }
+    }
+
+    pub fn address(&self, host: &str) -> String {
+        self.custom_address(host)
+            .unwrap_or_else(|| format!("https://{host}"))
     }
 
     /// The certificate authority and the proxy of a server (empty: none).
@@ -128,9 +163,22 @@ mod tests {
         assert_eq!(store.address("gitlab.com"), "https://gitlab.com");
         store.servers.get_mut("gitlab.com").unwrap().address = "https://x.y/gitlab".into();
         assert_eq!(store.address("gitlab.com"), "https://x.y/gitlab");
+        // An alias of ssh has the token of its server, or its own.
+        let work = Project {
+            host: "gitlab.com".into(),
+            path: "a/b".into(),
+            alias: "gitlab-work".into(),
+        };
+        assert_eq!(store.key(&work), "gitlab.com");
+        store.set_token("gitlab-work", "other");
+        assert_eq!(store.token(&store.key(&work)), "other");
+        assert_eq!(store.address_of(&work), "https://gitlab.com");
+        store.picked.insert("/code/app".into(), work);
         store.save().unwrap();
         assert_eq!(Store::load(), store);
         store.forget("gitlab.com");
         assert_eq!(store.token("gitlab.com"), "");
+        store.forget_all();
+        assert!(store.servers.is_empty() && store.token("gitlab-work").is_empty());
     }
 }

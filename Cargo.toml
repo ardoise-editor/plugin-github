@@ -1,6 +1,6 @@
 [package]
 name = "ardoise-github"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.90"
 publish = false
@@ -12,12 +12,14 @@ name = "github"
 path = "src/main.rs"
 
 [dependencies]
-ardoise-plugin = { git = "https://github.com/ardoise-editor/plugin-sdk", tag = "v0.19.0" }
+ardoise-plugin = { git = "https://github.com/ardoise-editor/plugin-sdk", tag = "v0.22.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 rust-i18n = "3"
+tempfile = "3"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync", "macros"] }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -29,6 +31,3 @@ keyring = { version = "3", default-features = false, features = ["sync-secret-se
 [profile.release]
 strip = true
 lto = true
-
-[dev-dependencies]
-tempfile = "3"
