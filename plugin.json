@@ -4,7 +4,7 @@
     "en": "GitHub",
     "fr": "GitHub"
   },
-  "version": "1.2.0",
+  "version": "1.2.1",
   "api": 1,
   "description": {
     "en": "The pull requests of the repository (list, make, read with files, diffs and comments, review, merge, close), the runs of GitHub Actions, the tags and the releases, in a tab of the Git panel",
